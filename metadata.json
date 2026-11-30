@@ -1,0 +1,6 @@
+{
+  "name": "3D 오목 (3D Gomoku 6x6x6)",
+  "description": "6x6x6 3차원 공간에서 펼쳐지는 인터랙티브 3D 오목 게임. AI 대전, 레이어 슬라이스 뷰, 13방향 승리 판정 및 실감나는 물리 렌더링 지원.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

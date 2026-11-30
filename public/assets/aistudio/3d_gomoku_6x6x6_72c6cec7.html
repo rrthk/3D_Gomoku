@@ -1,0 +1,344 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>3D 5목 게임 (6x6x6)</title>
+    <style>
+        body { 
+            margin: 0; 
+            overflow: hidden; 
+            background-color: #111; 
+            color: white; 
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+            user-select: none;
+        }
+        #info { 
+            position: absolute; 
+            top: 15px; 
+            width: 100%; 
+            text-align: center; 
+            z-index: 100; 
+            font-size: 22px; 
+            font-weight: bold; 
+            text-shadow: 0px 2px 4px rgba(0,0,0,0.9);
+            pointer-events: none;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            gap: 12px;
+        }
+        .turn-badge {
+            background: rgba(0,0,0,0.6);
+            padding: 6px 16px;
+            border-radius: 20px;
+            border: 1px solid rgba(255, 255, 255, 0.15);
+            backdrop-filter: blur(8px);
+            display: inline-flex;
+            align-items: center;
+            gap: 10px;
+        }
+        #stones-icons {
+            font-size: 20px;
+            letter-spacing: 2px;
+            filter: drop-shadow(0 2px 4px rgba(0,0,0,0.5));
+        }
+        #message {
+            position: absolute; 
+            top: 70px; 
+            width: 100%; 
+            text-align: center;
+            z-index: 100; 
+            font-size: 24px; 
+            font-weight: bold; 
+            color: #2ecc71;
+            text-shadow: 0px 2px 6px rgba(0,0,0,0.9);
+            pointer-events: none;
+        }
+        /* 조작법 안내 박스 스타일 */
+        #controls-guide {
+            position: absolute; 
+            bottom: 20px; 
+            left: 20px;
+            background: rgba(0, 0, 0, 0.65); 
+            padding: 15px 18px; 
+            border-radius: 12px;
+            border: 1px solid rgba(255, 255, 255, 0.15); 
+            z-index: 100;
+            font-size: 14px; 
+            line-height: 1.6; 
+            pointer-events: none;
+            backdrop-filter: blur(8px);
+            box-shadow: 0 4px 12px rgba(0,0,0,0.4);
+        }
+        #controls-guide h4 { margin: 0 0 8px 0; font-size: 16px; color: #f1c40f; }
+
+        /* 재시작 버튼 스타일 */
+        #restart-btn {
+            position: absolute; 
+            top: 20px; 
+            right: 20px;
+            background: #e74c3c; 
+            color: white; 
+            border: none; 
+            padding: 10px 20px;
+            font-size: 15px; 
+            font-weight: bold; 
+            border-radius: 8px; 
+            cursor: pointer;
+            z-index: 100; 
+            box-shadow: 0 4px 10px rgba(0,0,0,0.3);
+            transition: all 0.2s ease;
+        }
+        #restart-btn:hover { 
+            background: #c0392b; 
+            transform: translateY(-2px);
+            box-shadow: 0 6px 14px rgba(0,0,0,0.4);
+        }
+        #restart-btn:active {
+            transform: translateY(0);
+        }
+    </style>
+</head>
+<body>
+    <div id="info">
+        <div class="turn-badge">
+            <span>3D 5목 (6x6x6)</span>
+            <span style="opacity: 0.4;">|</span>
+            <span>현재 차례: <span id="turn" style="color: #f1c40f;">흑돌 (Black)</span></span>
+            <span id="stones-icons">⚫</span>
+        </div>
+    </div>
+    <div id="message"></div>
+
+    <!-- 재시작 버튼 -->
+    <button id="restart-btn" onclick="resetGame()">게임 재시작</button>
+
+    <!-- 조작법 안내 UI -->
+    <div id="controls-guide">
+        <h4>🎮 조작 방법</h4>
+        • <b>돌 놓기:</b> 마우스 좌클릭<br>
+        • <b>시점 회전:</b> 마우스 우클릭 + 드래그<br>
+        • <b>화면 이동:</b> 마우스 좌클릭 + 드래그<br>
+        • <b>확대 / 축소:</b> 마우스 휠
+    </div>
+
+    <!-- Three.js 및 OrbitControls CDN -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
+    
+    <script>
+        // 1. 기본 씬, 카메라, 렌더러 설정
+        const scene = new THREE.Scene();
+        const camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 1000);
+        const renderer = new THREE.WebGLRenderer({ antialias: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+        document.body.appendChild(renderer.domElement);
+
+        // 조명 추가
+        const ambientLight = new THREE.AmbientLight(0xffffff, 0.7);
+        scene.add(ambientLight);
+        const directionalLight = new THREE.DirectionalLight(0xffffff, 0.9);
+        directionalLight.position.set(20, 30, 25);
+        scene.add(directionalLight);
+
+        // 6x6x6 보드 크기에 맞춰 카메라 위치 조정
+        camera.position.set(18, 18, 26);
+
+        // OrbitControls 추가
+        const controls = new THREE.OrbitControls(camera, renderer.domElement);
+        controls.enableDamping = true;
+
+        // 마우스 버튼 매핑 (우클릭: 회전, 좌클릭: 패닝)
+        controls.mouseButtons = {
+            LEFT: THREE.MOUSE.PAN,     
+            MIDDLE: THREE.MOUSE.DOLLY, 
+            RIGHT: THREE.MOUSE.ROTATE  
+        };
+
+        // 2. 게임 상태 및 3차원 배열 데이터 초기화 (6x6x6)
+        const boardSize = 6;
+        const spacing = 2.0; // 격자 간격 조절
+        let currentPlayer = 'black'; 
+        let stonesLeft = 1;          
+        let isGameOver = false;
+
+        let board = Array.from({ length: boardSize }, () =>
+            Array.from({ length: boardSize }, () => Array(boardSize).fill(null))
+        );
+
+        const gridGroup = new THREE.Group();
+        scene.add(gridGroup);
+
+        // 3. 3D 격자 마커 생성
+        const sphereGeo = new THREE.SphereGeometry(0.18, 16, 16);
+        const markerMaterial = new THREE.MeshLambertMaterial({ color: 0x555555, transparent: true, opacity: 0.4 });
+
+        const markers = [];
+        for (let x = 0; x < boardSize; x++) {
+            for (let y = 0; y < boardSize; y++) {
+                for (let z = 0; z < boardSize; z++) {
+                    const marker = new THREE.Mesh(sphereGeo, markerMaterial);
+                    marker.position.set(
+                        (x - (boardSize-1)/2) * spacing,
+                        (y - (boardSize-1)/2) * spacing,
+                        (z - (boardSize-1)/2) * spacing
+                    );
+                    marker.userData = { x, y, z };
+                    gridGroup.add(marker);
+                    markers.push(marker);
+                }
+            }
+        }
+
+        // 돌 오브젝트들을 따로 관리할 배열
+        let stoneObjects = [];
+
+        // UI 갱신 함수 (남은 돌 수에 맞춰 이모지 표시)
+        function updateTurnUI() {
+            const turnEl = document.getElementById('turn');
+            const iconsEl = document.getElementById('stones-icons');
+
+            const isBlack = currentPlayer === 'black';
+            turnEl.innerText = isBlack ? '흑돌 (Black)' : '백돌 (White)';
+            turnEl.style.color = isBlack ? '#f1c40f' : '#3498db';
+
+            // 남은 돌 개수만큼 이모지 반복 생성 (흑돌: ⚫, 백돌: ⚪)
+            const emoji = isBlack ? '⚫' : '⚪';
+            iconsEl.innerText = emoji.repeat(stonesLeft);
+        }
+
+        // 게임 초기화 함수
+        function resetGame() {
+            // 기존에 놓인 돌들 화면에서 제거
+            stoneObjects.forEach(stone => scene.remove(stone));
+            stoneObjects = [];
+
+            // 게임 데이터 초기화
+            board = Array.from({ length: boardSize }, () =>
+                Array.from({ length: boardSize }, () => Array(boardSize).fill(null))
+            );
+            currentPlayer = 'black';
+            stonesLeft = 1;
+            isGameOver = false;
+
+            // UI 텍스트 복구
+            document.getElementById('message').innerText = "";
+            updateTurnUI();
+        }
+
+        // 4. 승리 판정 함수 (3차원 13방향 체크)
+        function checkWin(x, y, z, player) {
+            const directions = [
+                [1,0,0], [0,1,0], [0,0,1], 
+                [1,1,0], [1,-1,0], [0,1,1], [0,1,-1], [1,0,1], [1,0,-1], 
+                [1,1,1], [1,1,-1], [1,-1,1], [1,-1,-1] 
+            ];
+
+            for (let [dx, dy, dz] of directions) {
+                let count = 1;
+
+                let nx = x + dx, ny = y + dy, nz = z + dz;
+                while (nx >= 0 && nx < boardSize && ny >= 0 && ny < boardSize && nz >= 0 && nz < boardSize && board[nx][ny][nz] === player) {
+                    count++;
+                    nx += dx; ny += dy; nz += dz;
+                }
+
+                nx = x - dx; ny = y - dy; nz = z - dz;
+                while (nx >= 0 && nx < boardSize && ny >= 0 && ny < boardSize && nz >= 0 && nz < boardSize && board[nx][ny][nz] === player) {
+                    count++;
+                    nx -= dx; ny -= dy; nz -= dz;
+                }
+
+                if (count >= 5) return true;
+            }
+            return false;
+        }
+
+        // 5. 마우스 드래그 거리 측정 (단순 클릭과 드래그 구분)
+        let pointerDownPos = { x: 0, y: 0 };
+        let isDragging = false;
+
+        window.addEventListener('pointerdown', (event) => {
+            pointerDownPos.x = event.clientX;
+            pointerDownPos.y = event.clientY;
+            isDragging = false;
+        });
+
+        window.addEventListener('pointermove', (event) => {
+            const moveDist = Math.hypot(event.clientX - pointerDownPos.x, event.clientY - pointerDownPos.y);
+            if (moveDist > 5) {
+                isDragging = true;
+            }
+        });
+
+        window.addEventListener('pointerup', (event) => {
+            if (isGameOver) return;
+            if (isDragging || event.button !== 0) return;
+
+            const mouse = new THREE.Vector2();
+            mouse.x = (event.clientX / window.innerWidth) * 2 - 1;
+            mouse.y = -(event.clientY / window.innerHeight) * 2 + 1;
+
+            const raycaster = new THREE.Raycaster();
+            raycaster.setFromCamera(mouse, camera);
+            const intersects = raycaster.intersectObjects(gridGroup.children);
+
+            if (intersects.length > 0) {
+                const marker = intersects[0].object;
+                const { x, y, z } = marker.userData;
+
+                if (board[x][y][z] === null) {
+                    board[x][y][z] = currentPlayer;
+
+                    const stoneGeo = new THREE.SphereGeometry(0.42, 32, 32);
+                    const stoneMat = new THREE.MeshStandardMaterial({
+                        color: currentPlayer === 'black' ? 0x222222 : 0xdddddd,
+                        roughness: 0.2,
+                        metalness: 0.1
+                    });
+                    const stone = new THREE.Mesh(stoneGeo, stoneMat);
+                    stone.position.copy(marker.position);
+                    scene.add(stone);
+                    stoneObjects.push(stone);
+
+                    if (checkWin(x, y, z, currentPlayer)) {
+                        isGameOver = true;
+                        const winnerText = currentPlayer === 'black' ? '흑돌 (Black)' : '백돌 (White)';
+                        document.getElementById('message').innerText = `🎉 승리! ${winnerText} 승리하셨습니다! (우측 상단 재시작 버튼)`;
+                        document.getElementById('stones-icons').innerText = '🏆';
+                        return;
+                    }
+
+                    stonesLeft--;
+                    if (stonesLeft === 0) {
+                        currentPlayer = currentPlayer === 'black' ? 'white' : 'black';
+                        stonesLeft = 2; 
+                    }
+
+                    updateTurnUI();
+                }
+            }
+        });
+
+        // 초기 UI 설정
+        updateTurnUI();
+
+        // 6. 애니메이션 루프
+        function animate() {
+            requestAnimationFrame(animate);
+            controls.update();
+            renderer.render(scene, camera);
+        }
+        animate();
+
+        // 창 크기 대응
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+    </script>
+</body>
+</html>
