@@ -29,6 +29,7 @@ import {
 import { checkWinAt, createEmptyBoard, cloneBoard } from './game/rules';
 import { getAIMove, getHintMove } from './game/ai';
 import { soundManager } from './audio/sound';
+import { P2PMultiplayerClient } from './network/p2pRoomEngine';
 import { ThreeCanvas } from './components/ThreeCanvas';
 import { HeaderBar } from './components/HeaderBar';
 import { ControlDock } from './components/ControlDock';
@@ -134,6 +135,11 @@ export default function App() {
   const [mySlot, setMySlot] = useState<PlayerSlot | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const socketRef = useRef<WebSocket | null>(null);
+  const p2pClientRef = useRef<P2PMultiplayerClient | null>(null);
+  const useP2PRef = useRef<boolean>(
+    typeof window !== 'undefined' && window.location.hostname.endsWith('.github.io')
+  );
+  const pendingMsgsRef = useRef<ClientMessage[]>([]);
   const prevRoomStatusRef = useRef<OnlineRoomState['status'] | null>(null);
   const errorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [isChatOpen, setIsChatOpen] = useState<boolean>(() =>
@@ -172,6 +178,10 @@ export default function App() {
       if (errorTimerRef.current) {
         clearTimeout(errorTimerRef.current);
       }
+      p2pClientRef.current?.destroy();
+      p2pClientRef.current = null;
+      socketRef.current?.close();
+      socketRef.current = null;
     };
   }, []);
 
@@ -210,9 +220,141 @@ export default function App() {
     soundManager.setEnabled(settings.soundEnabled);
   }, [settings.soundEnabled]);
 
-  // WebSocket Connection Initializer
+  // Shared Online Server/Host Message Handler (used by both WebSocket & WebRTC P2P)
+  const handleServerMessage = useCallback((msg: ServerMessage) => {
+    switch (msg.type) {
+      case 'ROOM_STATE': {
+        const { room, yourSlot } = msg.payload;
+        const prevStatus = prevRoomStatusRef.current;
+        prevRoomStatusRef.current = room.status;
+
+        setOnlineRoomState(room);
+        setMySlot(yourSlot);
+        setIsOnline(true);
+        setBoard(room.board);
+        setCurrentPlayer(room.currentPlayer);
+        setStonesLeft(room.stonesLeft);
+        setMoves(room.moves);
+        setClocks(room.clocks);
+        setIsGameOver(room.isGameOver);
+        setWinResult(room.winResult);
+        if (room.status === 'playing') {
+          setCurrentView('game');
+          if (prevStatus !== 'playing') {
+            setIsOnlineLobbyOpen(false);
+            if (!room.isGameOver) {
+              clearWinRevealTimer();
+              setIsWinModalOpen(false);
+            }
+          }
+        }
+        if (room.isGameOver && room.winResult) {
+          clearWinRevealTimer();
+          setIsWinModalOpen(true);
+        }
+        break;
+      }
+
+      case 'CLOCK_TICK': {
+        setClocks(msg.payload.clocks);
+        setCurrentPlayer(msg.payload.currentPlayer);
+        break;
+      }
+
+      case 'MOVE_MADE': {
+        const { move, nextPlayer, stonesLeft: sl, clocks: newClocks } = msg.payload;
+        soundManager.playStonePlace(move.player);
+
+        setBoard((prev) => {
+          const nb = cloneBoard(prev);
+          nb[move.x][move.y][move.z] = move.player;
+          return nb;
+        });
+        setMoves((prev) => [...prev, move]);
+        setCurrentPlayer(nextPlayer);
+        setStonesLeft(sl);
+        setClocks(newClocks);
+        break;
+      }
+
+      case 'GAME_OVER': {
+        const { winResult: wr, clocks: finalClocks } = msg.payload;
+        prevRoomStatusRef.current = 'ended';
+        setIsGameOver(true);
+        setWinResult(wr);
+        setClocks(finalClocks);
+        setOnlineRoomState((prev) =>
+          prev
+            ? {
+                ...prev,
+                status: 'ended',
+                isGameOver: true,
+                winResult: wr,
+                clocks: finalClocks,
+              }
+            : prev
+        );
+
+        triggerWinDisplay(wr);
+
+        if (wr.isDraw) {
+          soundManager.playDraw();
+        } else {
+          soundManager.playWin();
+        }
+        break;
+      }
+
+      case 'CHAT_MESSAGE': {
+        const { chatMessage } = msg.payload;
+        setOnlineRoomState((prev) => {
+          if (!prev) return prev;
+          if (prev.chat.some((m) => m.id === chatMessage.id)) return prev;
+          return { ...prev, chat: [...prev.chat, chatMessage].slice(-50) };
+        });
+
+        if (currentViewRef.current === 'game' && !isChatOpenRef.current) {
+          setUnreadChatCount((c) => c + 1);
+          setLatestChatToast(chatMessage);
+          if (chatToastTimerRef.current) {
+            clearTimeout(chatToastTimerRef.current);
+          }
+          chatToastTimerRef.current = setTimeout(() => {
+            setLatestChatToast(null);
+            chatToastTimerRef.current = null;
+          }, 4000);
+        }
+        break;
+      }
+
+      case 'ERROR': {
+        setErrorBanner(msg.payload.message);
+        if (errorTimerRef.current) {
+          clearTimeout(errorTimerRef.current);
+        }
+        errorTimerRef.current = setTimeout(() => {
+          setErrorBanner(null);
+          errorTimerRef.current = null;
+        }, 4000);
+        break;
+      }
+    }
+  }, [clearWinRevealTimer, triggerWinDisplay]);
+
+  const getOrCreateP2PClient = useCallback((): P2PMultiplayerClient => {
+    if (!p2pClientRef.current) {
+      p2pClientRef.current = new P2PMultiplayerClient(handleServerMessage);
+    }
+    return p2pClientRef.current;
+  }, [handleServerMessage]);
+
+  // WebSocket Connection Initializer (auto-falls back to WebRTC P2P when no WS backend exists)
   const connectSocket = useCallback((): WebSocket => {
-    if (socketRef.current && socketRef.current.readyState === WebSocket.OPEN) {
+    if (
+      socketRef.current &&
+      (socketRef.current.readyState === WebSocket.OPEN ||
+        socketRef.current.readyState === WebSocket.CONNECTING)
+    ) {
       return socketRef.current;
     }
 
@@ -220,153 +362,66 @@ export default function App() {
     const wsUrl = `${protocol}//${window.location.host}`;
     const ws = new WebSocket(wsUrl);
     socketRef.current = ws;
+    let didOpen = false;
+
+    ws.onopen = () => {
+      didOpen = true;
+      const queued = pendingMsgsRef.current.splice(0);
+      queued.forEach((m) => ws.send(JSON.stringify(m)));
+    };
 
     ws.onmessage = (event) => {
       try {
         const msg: ServerMessage = JSON.parse(event.data);
-
-        switch (msg.type) {
-          case 'ROOM_STATE': {
-            const { room, yourSlot } = msg.payload;
-            const prevStatus = prevRoomStatusRef.current;
-            prevRoomStatusRef.current = room.status;
-
-            setOnlineRoomState(room);
-            setMySlot(yourSlot);
-            setIsOnline(true);
-            setBoard(room.board);
-            setCurrentPlayer(room.currentPlayer);
-            setStonesLeft(room.stonesLeft);
-            setMoves(room.moves);
-            setClocks(room.clocks);
-            setIsGameOver(room.isGameOver);
-            setWinResult(room.winResult);
-            if (room.status === 'playing') {
-              setCurrentView('game');
-              if (prevStatus !== 'playing') {
-                setIsOnlineLobbyOpen(false);
-                if (!room.isGameOver) {
-                  clearWinRevealTimer();
-                  setIsWinModalOpen(false);
-                }
-              }
-            }
-            if (room.isGameOver && room.winResult) {
-              clearWinRevealTimer();
-              setIsWinModalOpen(true);
-            }
-            break;
-          }
-
-          case 'CLOCK_TICK': {
-            setClocks(msg.payload.clocks);
-            setCurrentPlayer(msg.payload.currentPlayer);
-            break;
-          }
-
-          case 'MOVE_MADE': {
-            const { move, nextPlayer, stonesLeft: sl, clocks: newClocks } = msg.payload;
-            soundManager.playStonePlace(move.player);
-
-            setBoard((prev) => {
-              const nb = cloneBoard(prev);
-              nb[move.x][move.y][move.z] = move.player;
-              return nb;
-            });
-            setMoves((prev) => [...prev, move]);
-            setCurrentPlayer(nextPlayer);
-            setStonesLeft(sl);
-            setClocks(newClocks);
-            break;
-          }
-
-          case 'GAME_OVER': {
-            const { winResult: wr, clocks: finalClocks } = msg.payload;
-            prevRoomStatusRef.current = 'ended';
-            setIsGameOver(true);
-            setWinResult(wr);
-            setClocks(finalClocks);
-            setOnlineRoomState((prev) =>
-              prev
-                ? {
-                    ...prev,
-                    status: 'ended',
-                    isGameOver: true,
-                    winResult: wr,
-                    clocks: finalClocks,
-                  }
-                : prev
-            );
-
-            triggerWinDisplay(wr);
-
-            if (wr.isDraw) {
-              soundManager.playDraw();
-            } else {
-              soundManager.playWin();
-            }
-            break;
-          }
-
-          case 'CHAT_MESSAGE': {
-            const { chatMessage } = msg.payload;
-            setOnlineRoomState((prev) => {
-              if (!prev) return prev;
-              if (prev.chat.some((m) => m.id === chatMessage.id)) return prev;
-              return { ...prev, chat: [...prev.chat, chatMessage].slice(-50) };
-            });
-
-            if (currentViewRef.current === 'game' && !isChatOpenRef.current) {
-              setUnreadChatCount((c) => c + 1);
-              setLatestChatToast(chatMessage);
-              if (chatToastTimerRef.current) {
-                clearTimeout(chatToastTimerRef.current);
-              }
-              chatToastTimerRef.current = setTimeout(() => {
-                setLatestChatToast(null);
-                chatToastTimerRef.current = null;
-              }, 4000);
-            }
-            break;
-          }
-
-          case 'ERROR': {
-            setErrorBanner(msg.payload.message);
-            if (errorTimerRef.current) {
-              clearTimeout(errorTimerRef.current);
-            }
-            errorTimerRef.current = setTimeout(() => {
-              setErrorBanner(null);
-              errorTimerRef.current = null;
-            }, 4000);
-            break;
-          }
-        }
+        handleServerMessage(msg);
       } catch (err) {
         console.error('Failed to parse WS message:', err);
       }
     };
 
+    const fallbackToP2P = () => {
+      if (didOpen || useP2PRef.current) return;
+      useP2PRef.current = true;
+      socketRef.current = null;
+      const queued = pendingMsgsRef.current.splice(0);
+      if (queued.length > 0) {
+        const client = getOrCreateP2PClient();
+        queued.forEach((m) => client.send(m));
+      }
+    };
+
+    ws.onerror = () => {
+      fallbackToP2P();
+    };
+
     ws.onclose = () => {
       socketRef.current = null;
       prevRoomStatusRef.current = null;
+      fallbackToP2P();
     };
 
     return ws;
-  }, []);
+  }, [getOrCreateP2PClient, handleServerMessage]);
 
-  // Send message helper
-  const sendWsMessage = useCallback((msg: ClientMessage) => {
-    let ws = socketRef.current;
-    if (!ws || ws.readyState !== WebSocket.OPEN) {
-      ws = connectSocket();
-      ws.onopen = () => {
-        ws?.send(JSON.stringify(msg));
-      };
-    } else {
-      ws.send(JSON.stringify(msg));
-    }
-  }, [connectSocket]);
+  // Send message helper (routes to WebSocket or Serverless WebRTC P2P)
+  const sendWsMessage = useCallback(
+    (msg: ClientMessage) => {
+      if (useP2PRef.current) {
+        getOrCreateP2PClient().send(msg);
+        return;
+      }
+
+      const ws = socketRef.current;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify(msg));
+        return;
+      }
+
+      pendingMsgsRef.current.push(msg);
+      connectSocket();
+    },
+    [connectSocket, getOrCreateP2PClient]
+  );
 
   // Reset match to initial state
   const resetGame = useCallback((newSize?: BoardSize) => {
